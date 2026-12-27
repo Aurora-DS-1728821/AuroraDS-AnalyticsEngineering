@@ -2,7 +2,7 @@ import duckdb
 from datetime import datetime, timezone
 import config
 
-
+# This script loads raw CSV files into a DuckDB database as Bronze tables.
 def load_bronze():
     # Ensure the database folder exists
     config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
