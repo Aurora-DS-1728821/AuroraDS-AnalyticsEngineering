@@ -13,11 +13,11 @@ import config
 
 
 # ============================================================
-# 1. HELPER FUNCTIONS
+# 2. WRITE HELPER FUNCTIONS
 # ============================================================
-# Define small cleaning functions for each cleaning activity. These functions will be applied to the respective columns in the silver tables.
 
-import pandas as pd
+# Define small cleaning functions for each cleaning activity. 
+# These functions will be applied to the respective columns in the silver tables.
 
 # Helper function to save a DataFrame to DuckDB, dropping Bronze metadata columns if they exist
 def save_to_duckdb(con, df, table_name):
@@ -71,6 +71,7 @@ def standardise_date_format(df, column):
 def remove_duplicates(df):
     return df.drop_duplicates(keep="first")
 
+
 # Standardise postcode formats by removing trailing spaces, add one space in the middle, and converting to uppercase.
 def standardise_postcode(df, column):
     "Remove trailing spaces, add one space in the middle, and convert to uppercase."
@@ -79,11 +80,6 @@ def standardise_postcode(df, column):
     df[column] = df[column].str.upper()
     return df
 
-
-# Standardise titles
-def standardise_title_case(df, column):
-    df[column] = df[column].str.strip().str.title()
-    return df
 
 # Create a mapping for category standardisation
 CATEGORY_MAP = {
@@ -117,7 +113,7 @@ AGE_BAND_MAP = {
     "60 plus": "60+",
 }
 
-
+# General helper function to map values in a column based on a provided mapping dictionary. It trims whitespace, converts to lowercase for matching, and maps messy variants to clean standard names. If a value is not found in the mapping, it retains the original value (title-cased).
 def map_values(df, column, mapping):
     """Trim, lowercase for matching, and map messy variants to clean standard names."""
     # First normalise slightly so the dictionary only needs lowercase keys
@@ -125,6 +121,14 @@ def map_values(df, column, mapping):
 
     # Replace using the mapping; keep original (title-cased) if not in the dict
     df[column] = cleaned.map(mapping).fillna(cleaned.str.title())
+    return df
+
+# Helper function to flag sign-entry typos and convert negative fines to positive values.
+
+def fix_negative_fines(df, column="fine_charged"):
+    """Flag sign-entry typos and convert negative fines to positive values."""
+    df["was_negative_fine"] = df[column] < 0
+    df[column] = df[column].abs()
     return df
 
 
@@ -139,7 +143,7 @@ def save_to_duckdb(con, df, table_name):
 
 
 # ============================================================
-# 1. BUILD SILVER TABLES
+# 3. BUILD SILVER TABLES
 # ============================================================
 
 # Build silver tables one by one, applying the relevant cleaning functions to each column. Save the cleaned data back to DuckDB.
@@ -187,7 +191,6 @@ def build_silver_items(con):
     save_to_duckdb(con, bronze_items_df, "silver_items")
 
 
-
 def build_silver_members(con):
     # Load bronze_members table
     bronze_members_df = con.execute("SELECT * FROM bronze_members").fetchdf()
@@ -213,7 +216,38 @@ def build_silver_members(con):
 
 
 
+def build_silver_loans(con):
+    # Load bronze_loans table
+    bronze_loans_df = con.execute("SELECT * FROM bronze_loans").fetchdf()
+    # Drop Bronze metadata columns if they exist
+    metadata_cols = ["_source_file", "_loaded_at"]
+    bronze_loans_df = bronze_loans_df.drop(columns=metadata_cols, errors="ignore")
 
+    # Apply cleaning functions to relevant columns
+    bronze_loans_df = trim_whitespace(bronze_loans_df, "loan_id")
+    bronze_loans_df = make_uppercase(bronze_loans_df, "loan_id")
+    bronze_loans_df = trim_whitespace(bronze_loans_df, "item_id")
+    bronze_loans_df = make_uppercase(bronze_loans_df, "item_id")
+    bronze_loans_df = trim_whitespace(bronze_loans_df, "member_id")
+    bronze_loans_df = make_uppercase(bronze_loans_df, "member_id")
+    bronze_loans_df = trim_whitespace(bronze_loans_df, "branch_id")
+    bronze_loans_df = make_uppercase(bronze_loans_df, "branch_id")
+    bronze_loans_df = standardise_date_format(bronze_loans_df, "loan_date")
+    bronze_loans_df = standardise_date_format(bronze_loans_df, "return_date")
+    bronze_loans_df = standardise_date_format(bronze_loans_df, "due_date")
+    bronze_loans_df = clean_money_column(bronze_loans_df, "fine_charged")
+    bronze_loans_df = fix_negative_fines(bronze_loans_df, "fine_charged")
+
+    # Verify no duplicates in loan_id
+    bronze_loans_df = remove_duplicates(bronze_loans_df)
+
+    # Save cleaned data to silver_loans table
+    save_to_duckdb(con, bronze_loans_df, "silver_loans")
+
+
+# ============================================================
+# 4. MAIN FUNCTION
+# ============================================================
 
 def main():
     con = duckdb.connect(str(config.DB_PATH))
@@ -223,6 +257,7 @@ def main():
         build_silver_branches(con)
         build_silver_items(con)
         build_silver_members(con)
+        build_silver_loans(con)
     finally:
         con.close()
 
