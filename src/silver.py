@@ -8,17 +8,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import duckdb
 import config
 
-def main():
-    con = duckdb.connect(str(config.DB_PATH))
-    try:
-        tables = con.execute("SHOW TABLES").fetchall()
-        print("Connected! Existing tables:", [t[0] for t in tables])
-    finally:
-        con.close()
-
-
-if __name__ == "__main__":
-    main()
 
 
 # Define small cleaning functions for each cleaning activity. These functions will be applied to the respective columns in the silver tables.
@@ -94,7 +83,55 @@ def save_to_duckdb(con, df, table_name):
         con.unregister("tmp_df")
 
 
+# Build silver tables one by one, applying the relevant cleaning functions to each column. Save the cleaned data back to DuckDB.
 
+def build_silver_branches(con):
+
+    # Load bronze_branches table
+    bronze_branches_df = con.execute("SELECT * FROM bronze_branches").fetchdf()
+    # Drop Bronze metadata columns if they exist
+    metadata_cols = ["_source_file", "_loaded_at"]
+    bronze_branches_df = bronze_branches_df.drop(columns=metadata_cols, errors="ignore")
+
+    # Apply cleaning functions to relevant columns
+    bronze_branches_df = trim_whitespace(bronze_branches_df, "branch_id")
+    bronze_branches_df = make_uppercase(bronze_branches_df, "branch_id")
+    bronze_branches_df = trim_whitespace(bronze_branches_df, "branch_name")
+    bronze_branches_df = trim_whitespace(bronze_branches_df, "area")
+
+    #Verify no duplicates in branch_id
+    bronze_branches_df = remove_duplicates(bronze_branches_df)
+
+    # Save cleaned data to silver_branches table
+    save_to_duckdb(con, bronze_branches_df, "silver_branches")
+
+
+def save_to_duckdb(con, df, table_name):
+    # Drop Bronze metadata columns if they exist
+    metadata_cols = ["_source_file", "_loaded_at"]
+    df = df.drop(columns=metadata_cols, errors="ignore")
+
+    con.register("tmp_df", df)
+    try:
+        con.execute(f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM tmp_df")
+        print(f"Saved {len(df)} rows to table: {table_name}")
+    finally:
+        con.unregister("tmp_df")
+
+
+
+def main():
+    con = duckdb.connect(str(config.DB_PATH))
+    try:
+        tables = con.execute("SHOW TABLES").fetchall()
+        print("Connected! Existing tables:", [t[0] for t in tables])
+        build_silver_branches(con)
+    finally:
+        con.close()
+
+
+if __name__ == "__main__":
+    main()
 
 
 
