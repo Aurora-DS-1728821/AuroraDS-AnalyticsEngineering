@@ -1,15 +1,22 @@
 # ============================================================
 # 1. IMPORTS & CONFIG
 # ============================================================
+
 import sys
 from pathlib import Path
-import pandas as pd
 
 # Ensure the project root is on Python's path no matter how the script is run
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+
+import pandas as pd
+import subprocess
 import duckdb
 import config
+
+
+
+
 
 
 # ============================================================
@@ -142,6 +149,13 @@ def save_to_duckdb(con, df, table_name):
         con.unregister("tmp_df")
 
 
+# Helper function to run pytest tests and raise an error if any tests fail.
+def run_tests():
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q"])
+    if result.returncode != 0:
+        raise RuntimeError("Data quality tests failed!")
+
+
 # ============================================================
 # 3. BUILD SILVER TABLES
 # ============================================================
@@ -258,6 +272,7 @@ def main():
         build_silver_items(con)
         build_silver_members(con)
         build_silver_loans(con)
+        run_tests()
     finally:
         con.close()
 
