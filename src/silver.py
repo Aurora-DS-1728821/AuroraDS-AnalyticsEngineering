@@ -1,3 +1,6 @@
+# ============================================================
+# 1. IMPORTS & CONFIG
+# ============================================================
 import sys
 from pathlib import Path
 import pandas as pd
@@ -9,10 +12,25 @@ import duckdb
 import config
 
 
-
+# ============================================================
+# 1. HELPER FUNCTIONS
+# ============================================================
 # Define small cleaning functions for each cleaning activity. These functions will be applied to the respective columns in the silver tables.
 
 import pandas as pd
+
+# Helper function to save a DataFrame to DuckDB, dropping Bronze metadata columns if they exist
+def save_to_duckdb(con, df, table_name):
+    # Drop Bronze metadata columns if they exist
+    metadata_cols = ["_source_file", "_loaded_at"]
+    df = df.drop(columns=metadata_cols, errors="ignore")
+
+    con.register("tmp_df", df)
+    try:
+        con.execute(f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM tmp_df")
+        print(f"Saved {len(df)} rows to table: {table_name}")
+    finally:
+        con.unregister("tmp_df")
 
 # Remove leading and trailing whitespace from string columns
 def trim_whitespace(df, column):
@@ -33,13 +51,14 @@ def clean_money_column(df, column):
 
 # Standardise date formats in a column, printing any values that fail to parse
 def standardise_date_format(df, column):
-    "Parse mixed date formats into datetime and print any values that fail."
-    raw = df[column]
-    parsed = pd.to_datetime(raw, format="mixed", dayfirst=True, errors="coerce")
+    """Parse ISO, UK slash, and UK text dates explicitly without swapping day/month."""
+    raw = df[column].astype("string").str.strip()
 
-    # Find rows that were NOT empty originally, but became NaT after parsing
-    failed_mask = raw.notna() & raw.astype(str).str.strip().ne("") & parsed.isna()
+    parsed = pd.to_datetime(raw, format="%Y-%m-%d", errors="coerce")
+    parsed = parsed.fillna(pd.to_datetime(raw, format="%d/%m/%Y", errors="coerce"))
+    parsed = parsed.fillna(pd.to_datetime(raw, format="%d %b %Y", errors="coerce"))
 
+    failed_mask = raw.notna() & raw.ne("") & parsed.isna()
     if failed_mask.any():
         failed_values = raw[failed_mask].unique().tolist()
         print(f"WARNING [{column}]: {failed_mask.sum()} value(s) became NaT -> {failed_values}")
@@ -47,16 +66,10 @@ def standardise_date_format(df, column):
     df[column] = parsed
     return df
 
+
 #remove duplicates from a dataframe, keeping the first occurrence
 def remove_duplicates(df):
     return df.drop_duplicates(keep="first")
-
-# Standardise age bands by removing whitespace and keeping only digits, hyphens, and '+' (e.g., '65+').
-def standardise_age_band(df, column):
-    "Remove whitespace and keep only digits, hyphens, and '+' (e.g., '65+')."
-    df[column] = df[column].str.replace(r"\s+", "", regex=True)
-    df[column] = df[column].str.replace(r"[^0-9\-+]", "", regex=True)
-    return df
 
 # Standardise postcode formats by removing trailing spaces, add one space in the middle, and converting to uppercase.
 def standardise_postcode(df, column):
@@ -87,7 +100,25 @@ CATEGORY_MAP = {
     "ref.": "Reference",
 }
 
-def map_category_values(df, column, mapping):
+# Create map for age bands standardisation
+AGE_BAND_MAP = {
+    "under 12": "Under 12",
+    "<12": "Under 12",
+    "12-17": "12-17",
+    "12 - 17": "12-17",
+    "12 to 17": "12-17",
+    "18-34": "18-34",
+    "18 - 34": "18-34",
+    "18 to 34": "18-34",
+    "35-59": "35-59",
+    "35 - 59": "35-59",
+    "35 to 59": "35-59",
+    "60+": "60+",
+    "60 plus": "60+",
+}
+
+
+def map_values(df, column, mapping):
     """Trim, lowercase for matching, and map messy variants to clean standard names."""
     # First normalise slightly so the dictionary only needs lowercase keys
     cleaned = df[column].str.strip().str.lower()
@@ -106,6 +137,10 @@ def save_to_duckdb(con, df, table_name):
     finally:
         con.unregister("tmp_df")
 
+
+# ============================================================
+# 1. BUILD SILVER TABLES
+# ============================================================
 
 # Build silver tables one by one, applying the relevant cleaning functions to each column. Save the cleaned data back to DuckDB.
 
@@ -141,7 +176,7 @@ def build_silver_items(con):
     bronze_items_df = make_uppercase(bronze_items_df, "item_id")
     bronze_items_df = trim_whitespace(bronze_items_df, "title")
     bronze_items_df = trim_whitespace(bronze_items_df, "item_type")
-    bronze_items_df = map_category_values(bronze_items_df, "category", CATEGORY_MAP)
+    bronze_items_df = map_values(bronze_items_df, "category", CATEGORY_MAP)
     bronze_items_df = clean_money_column(bronze_items_df, "replacement_cost")
     bronze_items_df = trim_whitespace(bronze_items_df, "home_branch_id")
     bronze_items_df = make_uppercase(bronze_items_df, "home_branch_id")
@@ -153,17 +188,30 @@ def build_silver_items(con):
 
 
 
-def save_to_duckdb(con, df, table_name):
+def build_silver_members(con):
+    # Load bronze_members table
+    bronze_members_df = con.execute("SELECT * FROM bronze_members").fetchdf()
     # Drop Bronze metadata columns if they exist
     metadata_cols = ["_source_file", "_loaded_at"]
-    df = df.drop(columns=metadata_cols, errors="ignore")
+    bronze_members_df = bronze_members_df.drop(columns=metadata_cols, errors="ignore")
 
-    con.register("tmp_df", df)
-    try:
-        con.execute(f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM tmp_df")
-        print(f"Saved {len(df)} rows to table: {table_name}")
-    finally:
-        con.unregister("tmp_df")
+    # Apply cleaning functions to relevant columns
+    bronze_members_df = trim_whitespace(bronze_members_df, "member_id")
+    bronze_members_df = make_uppercase(bronze_members_df, "member_id")
+    bronze_members_df = standardise_date_format(bronze_members_df, "join_date")
+    bronze_members_df = map_values(bronze_members_df, "age_band", AGE_BAND_MAP)
+    bronze_members_df = trim_whitespace(bronze_members_df, "membership_type")
+    bronze_members_df = trim_whitespace(bronze_members_df, "home_branch_id")
+    bronze_members_df = make_uppercase(bronze_members_df, "home_branch_id")
+    bronze_members_df = standardise_postcode(bronze_members_df, "postcode")
+
+    # Verify no duplicates in member_id
+    bronze_members_df = remove_duplicates(bronze_members_df)
+
+    # Save cleaned data to silver_members table
+    save_to_duckdb(con, bronze_members_df, "silver_members")
+
+
 
 
 
@@ -174,6 +222,7 @@ def main():
         print("Connected! Existing tables:", [t[0] for t in tables])
         build_silver_branches(con)
         build_silver_items(con)
+        build_silver_members(con)
     finally:
         con.close()
 
