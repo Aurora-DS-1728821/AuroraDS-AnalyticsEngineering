@@ -72,6 +72,30 @@ def standardise_title_case(df, column):
     df[column] = df[column].str.strip().str.title()
     return df
 
+# Create a mapping for category standardisation
+CATEGORY_MAP = {
+    "fiction": "Fiction",
+    "non-fiction": "Non-fiction",
+    "nonfiction": "Non-fiction",
+    "non fiction": "Non-fiction",
+    "children": "Children",
+    "children's": "Children",
+    "childrens": "Children",
+    "film": "Film",
+    "films": "Film",
+    "reference": "Reference",
+    "ref.": "Reference",
+}
+
+def map_category_values(df, column, mapping):
+    """Trim, lowercase for matching, and map messy variants to clean standard names."""
+    # First normalise slightly so the dictionary only needs lowercase keys
+    cleaned = df[column].str.strip().str.lower()
+
+    # Replace using the mapping; keep original (title-cased) if not in the dict
+    df[column] = cleaned.map(mapping).fillna(cleaned.str.title())
+    return df
+
 
 # Helper function to save to duckdb 
 def save_to_duckdb(con, df, table_name):
@@ -105,6 +129,29 @@ def build_silver_branches(con):
     # Save cleaned data to silver_branches table
     save_to_duckdb(con, bronze_branches_df, "silver_branches")
 
+def build_silver_items(con):
+    # Load bronze_items table
+    bronze_items_df = con.execute("SELECT * FROM bronze_items").fetchdf()
+    # Drop Bronze metadata columns if they exist
+    metadata_cols = ["_source_file", "_loaded_at"]
+    bronze_items_df = bronze_items_df.drop(columns=metadata_cols, errors="ignore")
+
+    # Apply cleaning functions to relevant columns
+    bronze_items_df = trim_whitespace(bronze_items_df, "item_id")
+    bronze_items_df = make_uppercase(bronze_items_df, "item_id")
+    bronze_items_df = trim_whitespace(bronze_items_df, "title")
+    bronze_items_df = trim_whitespace(bronze_items_df, "item_type")
+    bronze_items_df = map_category_values(bronze_items_df, "category", CATEGORY_MAP)
+    bronze_items_df = clean_money_column(bronze_items_df, "replacement_cost")
+    bronze_items_df = trim_whitespace(bronze_items_df, "home_branch_id")
+    bronze_items_df = make_uppercase(bronze_items_df, "home_branch_id")
+    # Verify no duplicates in item_id
+    bronze_items_df = remove_duplicates(bronze_items_df)
+
+    # Save cleaned data to silver_items table
+    save_to_duckdb(con, bronze_items_df, "silver_items")
+
+
 
 def save_to_duckdb(con, df, table_name):
     # Drop Bronze metadata columns if they exist
@@ -126,6 +173,7 @@ def main():
         tables = con.execute("SHOW TABLES").fetchall()
         print("Connected! Existing tables:", [t[0] for t in tables])
         build_silver_branches(con)
+        build_silver_items(con)
     finally:
         con.close()
 
