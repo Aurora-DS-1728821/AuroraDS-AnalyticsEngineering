@@ -250,6 +250,22 @@ def build_silver_loans(con):
     # Verify no duplicates in loan_id
     bronze_loans_df = remove_duplicates(bronze_loans_df)
 
+    # Flag impossible return dates (e.g., L004353 where return_date < loan_date)
+    bronze_loans_df["invalid_return_date"] = (
+        bronze_loans_df["return_date"].notna() & (bronze_loans_df["return_date"] < bronze_loans_df["loan_date"])
+    )
+
+    # Impute fine_charged = 0.00 ONLY for valid on-time returns
+    #    (supported by 4,409 / 4,409 valid on-time records in the data)
+    impute_mask = (
+        bronze_loans_df["return_date"].notna()
+        & (~bronze_loans_df["invalid_return_date"])
+        & (bronze_loans_df["return_date"] <= bronze_loans_df["due_date"])
+        & bronze_loans_df["fine_charged"].isna()
+    )
+    bronze_loans_df["fine_imputed"] = impute_mask
+    bronze_loans_df.loc[impute_mask, "fine_charged"] = 0.00
+
     # Save cleaned data to silver_loans table
     save_to_duckdb(con, bronze_loans_df, "silver_loans")
 
@@ -267,9 +283,12 @@ def main():
         build_silver_items(con)
         build_silver_members(con)
         build_silver_loans(con)
-        run_tests()
+        
     finally:
         con.close()
+    run_tests()
+
+        
 
 
 if __name__ == "__main__":

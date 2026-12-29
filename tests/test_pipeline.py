@@ -6,6 +6,15 @@ import pytest
 import duckdb
 from pathlib import Path
 
+
+@pytest.fixture
+def con():
+    # Update the path to match your DuckDB database file
+    conn = duckdb.connect(str("data/db/pipeline.duckdb"), read_only=True)
+    yield conn
+    conn.close()
+
+
 from src.silver import (
     CATEGORY_MAP,
     AGE_BAND_MAP,
@@ -127,6 +136,45 @@ def test_fix_negative_fines():
     assert result.loc[2, "was_negative_fine"] == False
 
     assert pd.isna(result.loc[3, "fine_charged"])
+
+def test_invalid_return_dates_flagged(con):
+    df = con.execute("SELECT * FROM silver_loans").fetchdf()
+
+    unflagged = df[
+        df["return_date"].notna()
+        & (df["return_date"] < df["loan_date"])
+        & (~df["invalid_return_date"])
+    ]
+    assert len(unflagged) == 0, f"Found {len(unflagged)} unflagged invalid return_date rows"
+
+
+def test_fine_imputed(con):
+    df = con.execute("SELECT * FROM silver_loans").fetchdf()
+
+    imputed = df[df["fine_imputed"]]
+    bad_imputations = imputed[
+        (imputed["fine_charged"] != 0.00)
+        | imputed["fine_charged"].isna()
+        | imputed["return_date"].isna()
+        | imputed["invalid_return_date"]
+        | (imputed["return_date"] > imputed["due_date"])
+    ]
+    assert len(bad_imputations) == 0, f"Found {len(bad_imputations)} incorrectly imputed fine rows"
+
+
+def test_no_unimputed_missing_fines_on_time_returns(con):
+    df = con.execute("SELECT * FROM silver_loans").fetchdf()
+
+    leftover_nulls = df[
+        df["return_date"].notna()
+        & (~df["invalid_return_date"])
+        & (df["return_date"] <= df["due_date"])
+        & df["fine_charged"].isna()
+    ]
+    assert len(leftover_nulls) == 0, (
+        f"Found {len(leftover_nulls)} valid on-time returns with NULL fine_charged"
+    )
+
 
 # ============================================================
 # 3. CHECK FOR ORPHAN KEYS IN SILVER TABLES
