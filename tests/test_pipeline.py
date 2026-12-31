@@ -28,7 +28,7 @@ from src.silver import (
 )
 
 # ============================================================
-# 2. DEFINE UNIT TESTS
+# 2. DEFINE UNIT TESTS 
 # ============================================================
 
 
@@ -176,29 +176,37 @@ def test_no_unimputed_missing_fines_on_time_returns(con):
     )
 
 
-# ============================================================
-# 3. CHECK FOR ORPHAN KEYS IN SILVER TABLES
-# ============================================================
+# ---------------------------------------------------------
+# 3. SILVER TABLES DATA QUALITY TESTS
+# ---------------------------------------------------------
+def test_silver_primary_keys_unique_and_not_null(con):
+    pk_map = {
+        "silver_branches": "branch_id",
+        "silver_items": "item_id",
+        "silver_members": "member_id",
+        "silver_loans": "loan_id",
+    }
+    for table, pk in pk_map.items():
+        df = con.execute(f"SELECT {pk} FROM {table}").fetchdf()
+        assert df[pk].notna().all(), f"NULL primary key found in {table}.{pk}"
+        assert df[pk].duplicated().sum() == 0, f"Duplicate primary key found in {table}.{pk}"
 
 
-# DB_PATH = Path("..") / "data" / "db" / "pipeline.duckdb"
+def test_silver_date_sanity(con):
+    loans = con.execute("SELECT loan_date, due_date, return_date FROM silver_loans").fetchdf()
+    members = con.execute("SELECT join_date FROM silver_members").fetchdf()
+    today = pd.Timestamp.today().normalize()
+
+    assert (pd.to_datetime(loans["due_date"]) >= pd.to_datetime(loans["loan_date"])).all(), (
+        "Found due_date before loan_date"
+    )
 
 
-# def test_silver_loans_no_orphan_keys():
-#     con = duckdb.connect(DB_PATH, read_only=True)
-#     try:
-#         for col, ref_table in [
-#             ("member_id", "silver_members"),
-#             ("item_id", "silver_items"),
-#             ("branch_id", "silver_branches"),
-#         ]:
-#             orphans = con.execute(f"""
-#                 SELECT COUNT(*)
-#                 FROM silver_loans l
-#                 LEFT JOIN {ref_table} r ON l.{col} = r.{col}
-#                 WHERE r.{col} IS NULL
-#             """).fetchone()[0]
-#             assert orphans == 0, f"Found {orphans} orphan {col} values not in {ref_table}"
-#     finally:
-#         con.close()
+def test_silver_money_non_negative(con):
+    loans = con.execute("SELECT fine_charged FROM silver_loans").fetchdf()
+    items = con.execute("SELECT replacement_cost FROM silver_items").fetchdf()
+
+    assert (loans["fine_charged"].dropna() >= 0).all(), "Found negative fine_charged"
+    assert (items["replacement_cost"].dropna() >= 0).all(), "Found negative replacement_cost"
+
 

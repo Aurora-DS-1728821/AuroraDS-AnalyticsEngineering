@@ -266,6 +266,7 @@ def build_silver_loans(con):
     bronze_loans_df["fine_imputed"] = impute_mask
     bronze_loans_df.loc[impute_mask, "fine_charged"] = 0.00
 
+
     # Save cleaned data to silver_loans table
     save_to_duckdb(con, bronze_loans_df, "silver_loans")
 
