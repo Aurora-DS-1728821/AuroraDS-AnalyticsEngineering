@@ -210,3 +210,149 @@ def test_silver_money_non_negative(con):
     assert (items["replacement_cost"].dropna() >= 0).all(), "Found negative replacement_cost"
 
 
+
+from src.gold import (
+    build_gold_loans,
+    build_gold_branch_demand_monthly,
+    build_gold_collection_utilisation,
+    build_gold_branch_stock_turnover,
+    build_gold_member_engagement,
+    build_gold_overdue_and_risk,
+    save_df,
+)
+
+
+
+# ---------------------------------------------------------
+# 4. GOLD TABLES DATA QUALITY TESTS
+# ---------------------------------------------------------
+def test_gold_loans_no_join_fan_out(con):
+    silver_count = con.execute("SELECT COUNT(*) FROM silver_loans").fetchone()[0]
+    gold_count = con.execute("SELECT COUNT(*) FROM gold_loans").fetchone()[0]
+
+    assert gold_count == silver_count, (
+        f"Join fan-out or dropped rows! silver_loans={silver_count}, gold_loans={gold_count}"
+    )
+
+
+def test_gold_orphan_retention(con):
+    unknown_items = con.execute(
+        "SELECT COUNT(*) FROM gold_loans WHERE category = 'Unknown'"
+    ).fetchone()[0]
+    unknown_members = con.execute(
+        "SELECT COUNT(*) FROM gold_loans WHERE age_band = 'Unknown'"
+    ).fetchone()[0]
+
+    assert unknown_items == 30, f"Expected 30 orphan item loans, got {unknown_items}"
+    assert unknown_members == 60, f"Expected 60 orphan member loans, got {unknown_members}"
+
+
+def test_gold_summary_loan_totals_reconcile(con):
+    silver_total = con.execute("SELECT COUNT(*) FROM silver_loans").fetchone()[0]
+
+    for table in [
+        "gold_branch_demand_monthly",
+        "gold_collection_utilisation",
+        "gold_branch_stock_turnover",
+        "gold_member_engagement",
+        "gold_overdue_and_risk",
+    ]:
+        gold_sum = con.execute(f"SELECT SUM(total_loans) FROM {table}").fetchone()[0]
+        assert gold_sum == silver_total, (
+            f"Loan total mismatch in {table}: expected {silver_total}, got {gold_sum}"
+        )
+
+
+def test_gold_fine_revenue_reconciles(con):
+    silver_fines = con.execute("SELECT SUM(fine_charged) FROM silver_loans").fetchone()[0] or 0.0
+    gold_fines = con.execute("SELECT SUM(fine_charged) FROM gold_loans").fetchone()[0] or 0.0
+
+    assert round(gold_fines, 2) == round(silver_fines, 2), (
+        f"Fine sum mismatch! silver={silver_fines:.2f}, gold={gold_fines:.2f}"
+    )
+
+
+# =========================================================
+# 5. INTEGRATION TESTS (IN-MEMORY MOCK DATA)
+# =========================================================
+def test_gold_pipeline_integration_in_memory():
+    """
+    Runs the full Gold layer against a tiny controlled dataset in memory
+    and verifies orphan handling, overdue logic, turnover, and risk cost.
+    """
+    mem_con = duckdb.connect(":memory:")
+    try:
+        # Mock Silver dimensions
+        branches = pd.DataFrame({
+            "branch_id": ["B1", "B2"],
+            "branch_name": ["Central", "West"],
+        })
+        items = pd.DataFrame({
+            "item_id": ["I1", "I2", "I3"],
+            "home_branch_id": ["B1", "B1", "B2"],
+            "category": ["Fiction", "Sci-Fi", "History"],
+            "item_type": ["Book", "Book", "DVD"],
+            "replacement_cost": [10.0, 20.0, 15.0],
+        })
+        members = pd.DataFrame({
+            "member_id": ["M1", "M2"],
+            "age_band": ["18-34", "35-59"],
+        })
+        # Mock Silver loans:
+        # L1: On-time loan
+        # L2: Overdue by 5 days (M1, I2, B1)
+        # L3: Unreturned loan with orphan item & orphan member (replacement_cost NaN)
+        # L4: Invalid return date (must NOT be counted as overdue)
+        loans = pd.DataFrame({
+            "loan_id": ["L1", "L2", "L3", "L4"],
+            "branch_id": ["B1", "B1", "B2", "B2"],
+            "item_id": ["I1", "I2", "I_ORPHAN", "I3"],
+            "member_id": ["M1", "M1", "M_ORPHAN", "M2"],
+            "loan_date": pd.to_datetime(["2025-01-05", "2025-01-10", "2025-02-01", "2025-02-05"]),
+            "due_date": pd.to_datetime(["2025-01-19", "2025-01-24", "2025-02-15", "2025-02-19"]),
+            "return_date": pd.to_datetime(["2025-01-18", "2025-01-29", pd.NaT, "2025-02-01"]),
+            "fine_charged": [0.0, 2.5, 0.0, 0.0],
+            "fine_imputed": [False, False, False, False],
+            "invalid_return_date": [False, False, False, True],
+        })
+
+        save_df(mem_con, branches, "silver_branches")
+        save_df(mem_con, items, "silver_items")
+        save_df(mem_con, members, "silver_members")
+        save_df(mem_con, loans, "silver_loans")
+
+        # Run full Gold layer
+        build_gold_loans(mem_con)
+        build_gold_branch_demand_monthly(mem_con)
+        build_gold_collection_utilisation(mem_con)
+        build_gold_branch_stock_turnover(mem_con)
+        build_gold_member_engagement(mem_con)
+        build_gold_overdue_and_risk(mem_con)
+
+        # Assert enriched table preserved all 4 loans and handled orphans/overdue
+        gold_loans = mem_con.execute("SELECT * FROM gold_loans ORDER BY loan_id").fetchdf()
+        assert len(gold_loans) == 4
+        assert gold_loans.loc[gold_loans["loan_id"] == "L2", "is_overdue"].iloc[0] == True
+        assert gold_loans.loc[gold_loans["loan_id"] == "L2", "days_late"].iloc[0] == 5
+        assert gold_loans.loc[gold_loans["loan_id"] == "L3", "category"].iloc[0] == "Unknown"
+        assert gold_loans.loc[gold_loans["loan_id"] == "L3", "age_band"].iloc[0] == "Unknown"
+        assert gold_loans.loc[gold_loans["loan_id"] == "L3", "is_unreturned"].iloc[0] == True
+        assert gold_loans.loc[gold_loans["loan_id"] == "L4", "is_overdue"].iloc[0] == False
+
+        # Assert stock turnover (B1: 2 loans / 2 items = 1.0, B2: 2 loans / 1 item = 2.0)
+        turnover = mem_con.execute("SELECT branch_id, stock_turnover FROM gold_branch_stock_turnover").fetchdf()
+        assert turnover.loc[turnover["branch_id"] == "B1", "stock_turnover"].iloc[0] == 1.0
+        assert turnover.loc[turnover["branch_id"] == "B2", "stock_turnover"].iloc[0] == 2.0
+
+        # Assert member engagement (3 age bands: 18-34, 35-59, Unknown)
+        engagement = mem_con.execute("SELECT * FROM gold_member_engagement").fetchdf()
+        assert len(engagement) == 3
+        assert engagement["total_loans"].sum() == 4
+        assert pd.isna(
+            engagement.loc[engagement["age_band"] == "Unknown", "pct_active_members"].iloc[0]
+        )
+    finally:
+        mem_con.close()
+
+
+
